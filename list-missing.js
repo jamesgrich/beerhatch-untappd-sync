@@ -46,7 +46,7 @@ do {
   for (const n of page.nodes) if (n.metafield?.value) links.set(String(n.legacyResourceId), `UT-${n.metafield.value.trim()}`);
   cursor = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
 } while (cursor);
-const linkKeyFor = (v) => links.get(String(v.id)) || (v.sku && v.sku.startsWith("UT-") ? v.sku : null);
+const linkKeyFor = (v) => links.get(String(v.id)) || (v.sku && /^UT-\d+$/.test(v.sku.trim()) ? v.sku.trim() : null);
 
 const missing = products
   .filter(p => p.status === "active")

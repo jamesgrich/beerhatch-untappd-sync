@@ -256,13 +256,16 @@ try {
 }
 
 let allProducts = [];
+const legacyKeyCounts = new Map(); // "UT-<id>" → how many unlinked variants carry it as their SKU
 try {
   allProducts = await fetchAllProducts("id,title,body_html,vendor,tags,variants,images,status");
   const variantLinks = await fetchVariantLinks();
   // A linked variant's key comes from its metafield; an unlinked one falls
   // back to a legacy UT-<id> SKU. Any other SKU is Saul's own and is ignored.
+  // Only an exact UT-<digits> SKU counts — a hand-made SKU like UT-123-2 on an
+  // extra size must never be mistaken for a (missing) Untappd item.
   const linkKeyFor = (v) => variantLinks.get(String(v.id))
-    || (v.sku && v.sku.trim().startsWith("UT-") ? v.sku.trim() : null);
+    || (v.sku && /^UT-\d+$/.test(v.sku.trim()) ? v.sku.trim() : null);
   for (const prod of allProducts) {
     const hasImage = (prod.images || []).length > 0;
     const productFields = {
@@ -284,6 +287,7 @@ try {
       const key = linkKeyFor(variant);
       if (!key) continue;
       const linked = variantLinks.has(String(variant.id));
+      if (!linked) legacyKeyCounts.set(key, (legacyKeyCounts.get(key) || 0) + 1);
       // A real link always beats a SKU fallback for the same key (e.g. a manual
       // size whose UT- SKU was copied from the synced one).
       if (skuMap.get(key)?.linked && !linked) continue;
@@ -319,6 +323,24 @@ if (skuMap.size === 0) {
   );
   process.exit(0);
 }
+
+// Backfill the Untappd link on products that aren't on the menu right now
+// (mostly archived ones), from their legacy UT-<id> SKU — on-menu products get
+// it in the update pass below. Without this, an archived product whose SKU Saul
+// changes would only be found again by exact title when it returns, and a
+// renamed beer would then be created as a duplicate. Skips any UT- SKU shared
+// by more than one variant (can't tell which is the real one), and caps the
+// writes per run so the one-off backlog never hits Shopify's rate limit.
+let backfilled = 0;
+for (const [key, entry] of skuMap) {
+  if (backfilled >= 60) break;
+  if (entry.linked || legacyKeyCounts.get(key) !== 1) continue;
+  if (await setVariantLink(entry.variantId, key.slice(3))) {
+    entry.linked = true;
+    backfilled++;
+  }
+}
+if (backfilled) console.log(`Backfilled Untappd link on ${backfilled} off-menu product(s).`);
 
 const summary = {
   total_items_checked: 0,
@@ -608,8 +630,13 @@ if (summary.total_items_checked > 0 && !menuSizeImplausible) {
   const newMissState = { __menuBaseline: Math.max(menuBaseline, summary.total_items_checked) };
   const archivedThisRun = new Set();
 
+  // A product with any variant still on the menu is never "missing", whatever
+  // its other variants look like.
+  const productsOnMenu = new Set([...skuMap].filter(([k]) => seenSkus.has(k)).map(([, v]) => v.productId));
+
   for (const [sku, cached] of skuMap) {
     if (!sku.startsWith("UT-") || seenSkus.has(sku)) continue; // not ours, or still present
+    if (productsOnMenu.has(cached.productId)) continue;
     const missCount = (missState[sku] || 0) + 1;
     if (missCount < 2) {
       newMissState[sku] = missCount; // first miss — wait for a second before archiving
