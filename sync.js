@@ -164,10 +164,84 @@ const setProductMetafields = async (productId, metafields) => {
   }
 };
 
+// The link between a Shopify variant and its Untappd item lives in a variant
+// metafield (untappd.item_id), NOT the SKU — Saul uses SKUs for stock, so the
+// sync must never rewrite them (previously a re-added beer's new Untappd ID
+// overwrote its SKU, and any manual fix got overwritten again on the next run).
+// Variants synced before this change have no metafield yet; for those the
+// legacy UT-<id> SKU is used as a fallback and the metafield is backfilled.
+const LINK_NAMESPACE = "untappd";
+const LINK_KEY = "item_id";
+
+// variantId (string) → "UT-<untappd id>", for every variant carrying a link
+// metafield. Throws on any failure: carrying on without it would make every
+// variant whose SKU Saul has changed look unlinked → "missing from the menu"
+// → archived, so a failed fetch must stop the run instead.
+const fetchVariantLinks = async () => {
+  const links = new Map();
+  let cursor = null;
+  do {
+    const res = await axios.post(
+      `${shopifyBase}/graphql.json`,
+      {
+        query: `query($cursor: String) {
+          productVariants(first: 250, after: $cursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes { legacyResourceId metafield(namespace: "${LINK_NAMESPACE}", key: "${LINK_KEY}") { value } }
+          }
+        }`,
+        variables: { cursor },
+      },
+      { headers: shopifyHeaders }
+    );
+    if (res.data.errors) throw new Error(`GraphQL: ${JSON.stringify(res.data.errors)}`);
+    const page = res.data.data.productVariants;
+    for (const node of page.nodes) {
+      const value = node.metafield?.value?.trim();
+      if (value) links.set(String(node.legacyResourceId), `UT-${value}`);
+    }
+    cursor = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+    if (cursor) await sleep(500);
+  } while (cursor);
+  return links;
+};
+
+const setVariantLink = async (variantId, untappdId) => {
+  try {
+    const res = await axios.post(
+      `${shopifyBase}/graphql.json`,
+      {
+        query: `mutation($metafields: [MetafieldsSetInput!]!) {
+          metafieldsSet(metafields: $metafields) {
+            userErrors { field message }
+          }
+        }`,
+        variables: {
+          metafields: [{
+            ownerId: `gid://shopify/ProductVariant/${variantId}`,
+            namespace: LINK_NAMESPACE,
+            key: LINK_KEY,
+            type: "single_line_text_field",
+            value: String(untappdId),
+          }],
+        },
+      },
+      { headers: shopifyHeaders }
+    );
+    const errors = res.data.errors || res.data.data?.metafieldsSet?.userErrors || [];
+    if (errors.length) throw new Error(JSON.stringify(errors));
+    return true;
+  } catch (err) {
+    console.log(`Warning: could not set Untappd link on variant ${variantId}: ${extractError(err)}`);
+    return false;
+  }
+};
+
 // --- MAP EXISTING CATALOG ---
 console.log("Mapping existing catalog...");
-const skuMap = new Map(); // SKU → { productId, variantId, hasImage }
-const titleMap = new Map(); // normalized title → { productId, hasImage, variants: [{variantId, sku, option1}] }
+// Keyed by Untappd link ("UT-<item id>"), not by SKU — see fetchVariantLinks.
+const skuMap = new Map(); // "UT-<id>" → { productId, variantId, hasImage, linked, ... }
+const titleMap = new Map(); // normalized title → { productId, hasImage, variants: [{variantId, sku, linkKey, option1}] }
 const exportPatches = new Map(); // productId → fresh {id,title,hasImage} for anything created/updated this run
 const seenSkus = new Set(); // every UT-<id> SKU actually present on this run's Untappd menu
 
@@ -184,6 +258,11 @@ try {
 let allProducts = [];
 try {
   allProducts = await fetchAllProducts("id,title,body_html,vendor,tags,variants,images,status");
+  const variantLinks = await fetchVariantLinks();
+  // A linked variant's key comes from its metafield; an unlinked one falls
+  // back to a legacy UT-<id> SKU. Any other SKU is Saul's own and is ignored.
+  const linkKeyFor = (v) => variantLinks.get(String(v.id))
+    || (v.sku && v.sku.trim().startsWith("UT-") ? v.sku.trim() : null);
   for (const prod of allProducts) {
     const hasImage = (prod.images || []).length > 0;
     const productFields = {
@@ -198,24 +277,29 @@ try {
       hasImage,
       ...productFields,
       variants: (prod.variants || []).map(v => ({
-        variantId: v.id, sku: v.sku, option1: v.option1, price: v.price, barcode: v.barcode || "",
+        variantId: v.id, sku: v.sku, linkKey: linkKeyFor(v), option1: v.option1, price: v.price, barcode: v.barcode || "",
       })),
     });
     for (const variant of (prod.variants || [])) {
-      if (variant.sku) {
-        skuMap.set(variant.sku.trim(), {
-          productId: prod.id,
-          variantId: variant.id,
-          hasImage,
-          ...productFields,
-          option1: variant.option1,
-          price: variant.price,
-          barcode: variant.barcode || "",
-        });
-      }
+      const key = linkKeyFor(variant);
+      if (!key) continue;
+      const linked = variantLinks.has(String(variant.id));
+      // A real link always beats a SKU fallback for the same key (e.g. a manual
+      // size whose UT- SKU was copied from the synced one).
+      if (skuMap.get(key)?.linked && !linked) continue;
+      skuMap.set(key, {
+        productId: prod.id,
+        variantId: variant.id,
+        hasImage,
+        linked,
+        ...productFields,
+        option1: variant.option1,
+        price: variant.price,
+        barcode: variant.barcode || "",
+      });
     }
   }
-  console.log(`Mapped ${skuMap.size} existing variants across ${titleMap.size} products.`);
+  console.log(`Mapped ${skuMap.size} existing variants across ${titleMap.size} products (${variantLinks.size} linked by Untappd ID).`);
 } catch (err) {
   console.log(`Warning mapping catalog: ${extractError(err)}`);
 }
@@ -314,6 +398,13 @@ for (const menu of menuIds) {
       const cached = skuMap.get(expectedSku);
       const { productId, variantId, hasImage } = cached;
 
+      // Backfill the Untappd link on variants still matched only by their
+      // legacy UT- SKU, so Saul can change that SKU without breaking the link.
+      if (!cached.linked && await setVariantLink(variantId, item.id)) {
+        cached.linked = true;
+        console.log(`Linked: ${formattedTitle} → Untappd ID ${item.id}`);
+      }
+
       if (!needsUpdate(cached, {
         title: formattedTitle, body_html: bodyHtml, vendor: brewery, tags,
         option1: sizeOptionValue, barcode: item.upc || "", price: variantPrice,
@@ -350,7 +441,6 @@ for (const menu of menuIds) {
         const variantPayload = {
           variant: {
             id: variantId,
-            sku: expectedSku,
             barcode: item.upc || "",
             option1: sizeOptionValue,
           },
@@ -373,11 +463,15 @@ for (const menu of menuIds) {
       }
     } else if (titleMap.has(formattedTitle.trim().toLowerCase())) {
       // --- RETARGET existing product by title (Untappd re-issued a new item ID, e.g. after OOS delete/re-add) ---
-      // Always writes: the SKU itself is stale here (that's why we matched by
-      // title instead), so there's no "unchanged" case to diff against — skipping
-      // would leave the variant permanently pointed at the old SKU.
+      // Always writes: the Untappd link itself is stale here (that's why we
+      // matched by title instead), so there's no "unchanged" case to diff
+      // against. Only the link moves to the new ID — the SKU is left alone.
       const { productId, hasImage, variants } = titleMap.get(formattedTitle.trim().toLowerCase());
-      const existingVariant = variants.find(v => v.option1 === sizeOptionValue) || variants[0];
+      // Prefer the variant that was linked to Untappd before, so a size Saul
+      // added by hand is never taken over.
+      const existingVariant = variants.find(v => v.linkKey)
+        || variants.find(v => v.option1 === sizeOptionValue)
+        || variants[0];
       try {
         const productPayload = {
           product: {
@@ -405,7 +499,6 @@ for (const menu of menuIds) {
         const variantPayload = {
           variant: {
             id: existingVariant.variantId,
-            sku: expectedSku,
             barcode: item.upc || "",
             option1: sizeOptionValue,
           },
@@ -419,10 +512,16 @@ for (const menu of menuIds) {
         );
 
         await setProductMetafields(productId, metafields);
+        const linked = await setVariantLink(existingVariant.variantId, item.id);
         summary.existing_beers_updated++;
-        skuMap.set(expectedSku, { productId, variantId: existingVariant.variantId, hasImage });
+        // Drop the stale key so the archive pass below doesn't count this
+        // product as "missing" under its old Untappd ID.
+        if (skuMap.get(existingVariant.linkKey)?.variantId === existingVariant.variantId) {
+          skuMap.delete(existingVariant.linkKey);
+        }
+        skuMap.set(expectedSku, { productId, variantId: existingVariant.variantId, hasImage, linked });
         exportPatches.set(productId, { id: productId, title: formattedTitle, hasImage: hasImage || !!labelImage });
-        console.log(`Retargeted: ${formattedTitle} | Size: ${sizeOptionValue} | SKU ${existingVariant.sku || "(none)"} → ${expectedSku}`);
+        console.log(`Retargeted: ${formattedTitle} | Size: ${sizeOptionValue} | Untappd ID ${existingVariant.linkKey || "(none)"} → ${expectedSku} | SKU ${existingVariant.sku || "(none)"} unchanged`);
       } catch (err) {
         summary.failed_items++;
         console.log(`Failed retarget for ${formattedTitle}: ${extractError(err)}`);
@@ -431,7 +530,7 @@ for (const menu of menuIds) {
       // --- CREATE new product ---
       try {
         const newVariant = {
-          sku: expectedSku,
+          sku: expectedSku, // starting SKU only — Saul can change it; the link is the metafield
           barcode: item.upc || "",
           inventory_management: "shopify",
           option1: sizeOptionValue,
@@ -462,21 +561,24 @@ for (const menu of menuIds) {
         );
 
         const newProductId = res.data.product.id;
+        const newVariantId = res.data.product.variants[0].id;
         await setProductCategory(newProductId);
         await setProductMetafields(newProductId, metafields);
+        const linked = await setVariantLink(newVariantId, item.id);
         summary.new_beers_added++;
         exportPatches.set(newProductId, { id: newProductId, title: formattedTitle, hasImage: !!labelImage });
         console.log(`Created: ${formattedTitle} | Size: ${sizeOptionValue}${variantPrice ? ` | £${variantPrice}` : ""}`);
 
         skuMap.set(expectedSku, {
           productId: newProductId,
-          variantId: res.data.product.variants[0].id,
+          variantId: newVariantId,
           hasImage: !!labelImage,
+          linked,
         });
         titleMap.set(formattedTitle.trim().toLowerCase(), {
           productId: newProductId,
           hasImage: !!labelImage,
-          variants: [{ variantId: res.data.product.variants[0].id, sku: expectedSku, option1: sizeOptionValue }],
+          variants: [{ variantId: newVariantId, sku: expectedSku, linkKey: expectedSku, option1: sizeOptionValue }],
         });
       } catch (err) {
         summary.failed_items++;

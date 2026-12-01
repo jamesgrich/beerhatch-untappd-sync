@@ -1,6 +1,7 @@
 import axios from "axios";
 
-// Read-only: lists ACTIVE Shopify products whose UT-<id> SKU isn't on the
+// Read-only: lists ACTIVE Shopify products whose Untappd link (the
+// untappd.item_id variant metafield, or a legacy UT-<id> SKU) isn't on the
 // current Untappd menu — i.e. what the archive pass would archive. Changes
 // nothing on Shopify and doesn't touch sync-state.json.
 const utEmail = process.env.UT_EMAIL;
@@ -30,9 +31,26 @@ while (url) {
   if (url) await sleep(500);
 }
 
+// Same link rule as sync.js: metafield first, legacy UT- SKU as fallback.
+const links = new Map();
+let cursor = null;
+do {
+  const res = await axios.post(`${shopifyBase}/graphql.json`, {
+    query: `query($cursor: String) { productVariants(first: 250, after: $cursor) {
+      pageInfo { hasNextPage endCursor }
+      nodes { legacyResourceId metafield(namespace: "untappd", key: "item_id") { value } } } }`,
+    variables: { cursor },
+  }, { headers: { "X-Shopify-Access-Token": shopifyToken } });
+  if (res.data.errors) throw new Error(JSON.stringify(res.data.errors));
+  const page = res.data.data.productVariants;
+  for (const n of page.nodes) if (n.metafield?.value) links.set(String(n.legacyResourceId), `UT-${n.metafield.value.trim()}`);
+  cursor = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
+} while (cursor);
+const linkKeyFor = (v) => links.get(String(v.id)) || (v.sku && v.sku.startsWith("UT-") ? v.sku : null);
+
 const missing = products
   .filter(p => p.status === "active")
-  .map(p => ({ p, skus: (p.variants || []).map(v => v.sku).filter(s => s && s.startsWith("UT-")) }))
+  .map(p => ({ p, skus: (p.variants || []).map(linkKeyFor).filter(Boolean) }))
   .filter(({ skus }) => skus.length && !skus.some(s => menuSkus.has(s)))
   .sort((a, b) => a.p.title.localeCompare(b.p.title));
 
